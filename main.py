@@ -10,6 +10,8 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 import httpx
 from io import StringIO
+import re
+from urllib.parse import unquote
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -79,14 +81,30 @@ def csv_dict_from_response_dict(data):
 
     return response
 
-async def fetch_doi_data(doi: str, client: httpx.AsyncClient) -> Dict[str, Any]:
+# A DOI as people paste it: "https://doi.org/10.x/y", "http://dx.doi.org/10.x/y",
+# "doi.org/10.x/y", "doi:10.x/y", "DOI: 10.x/y". Strip the wrapper, keep the DOI.
+DOI_PREFIX_RE = re.compile(r"^(?:https?://)?(?:dx\.)?doi\.org/|^doi:\s*", re.IGNORECASE)
+
+
+def normalize_doi(raw: str) -> str:
+    """Turn a pasted DOI (bare, doi.org URL or doi: prefix) into a bare DOI."""
+    doi = raw.strip()
+    doi = DOI_PREFIX_RE.sub("", doi, count=1).strip()
+    if "%2f" in doi.lower():
+        # URL-encoded DOI from a link (10.1038%2Fnature12373)
+        doi = unquote(doi)
+    return doi
+
+
+async def fetch_doi_data(raw_doi: str, client: httpx.AsyncClient) -> Dict[str, Any]:
     """Fetch data for a single DOI from the Unpaywall API."""
+    doi = normalize_doi(raw_doi)
     # Validate DOI format
     if not doi.startswith("10."):
         return {
-            "doi": doi,
+            "doi": raw_doi,
             "error": "Invalid DOI format",
-            "message": "DOI must start with '10.'"
+            "message": "DOI must start with '10.' (a doi.org link or doi: prefix is fine)"
         }
     
     url = f"{UNPAYWALL_API_BASE_URL}/{doi}"
@@ -101,21 +119,21 @@ async def fetch_doi_data(doi: str, client: httpx.AsyncClient) -> Dict[str, Any]:
     except httpx.HTTPStatusError as e:
         # Handle HTTP errors (4xx, 5xx)
         return {
-            "doi": doi,
+            "doi": raw_doi,
             "error": f"HTTP error: {e.response.status_code}",
             "message": str(e)
         }
     except httpx.RequestError as e:
         # Handle request errors (connection, timeout, etc.)
         return {
-            "doi": doi,
+            "doi": raw_doi,
             "error": "Request error",
             "message": str(e)
         }
     except Exception as e:
         # Handle any other unexpected errors
         return {
-            "doi": doi,
+            "doi": raw_doi,
             "error": "Unexpected error",
             "message": str(e)
         }
@@ -183,15 +201,17 @@ async def process_dois(request: DoiRequest) -> Dict[str, Any]:
     for item in jsonl_results:
         jsonl_output += json.dumps(item) + "\n"
     
-    # Generate CSV format
-    csv_output = ""
-    if csv_data:
-        output = StringIO()
-        writer = csv.DictWriter(output, fieldnames=csv_fieldnames)
-        writer.writeheader()
-        for row in csv_data:
-            writer.writerow(row)
-        csv_output = output.getvalue()
+    # Generate CSV format. Always write the header, so a list where no DOI was
+    # found still returns a CSV (the page used to read an empty string as a
+    # failed request and show "Sorry, there was a problem!").
+    if not csv_fieldnames:
+        csv_fieldnames = list(csv_dict_from_response_dict({"doi": None}).keys())
+    output = StringIO()
+    writer = csv.DictWriter(output, fieldnames=csv_fieldnames)
+    writer.writeheader()
+    for row in csv_data:
+        writer.writerow(row)
+    csv_output = output.getvalue()
     
     return {
         "results": doi_results,
